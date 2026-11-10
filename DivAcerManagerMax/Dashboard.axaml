@@ -90,6 +90,13 @@
             <Setter Property="Foreground" Value="{StaticResource InkSecondaryBrush}" />
         </Style>
 
+        <!-- Small header button (EDIT CURVE): 22 px tall so the title row grows only ~6 px -->
+        <Style Selector="Button.Compact">
+            <Setter Property="Padding" Value="8 2" />
+            <Setter Property="MinHeight" Value="22" />
+            <Setter Property="FontSize" Value="11" />
+        </Style>
+
         <Style Selector="Grid.TitleRow">
             <Setter Property="Margin" Value="0 0 0 8" />
         </Style>
@@ -215,10 +222,10 @@
                                                    Text="{Binding BatteryStatus}" />
                                     </Grid>
                                     <Grid Classes="KeyValue" ColumnDefinitions="*,Auto,Auto">
-                                        <TextBlock Classes="Label" Text="Remaining" />
+                                        <TextBlock Classes="Label" Text="{Binding BatteryTimeLabel}" />
                                         <TextBlock x:Name="BatteryTimeRemaining" Grid.Column="1" Classes="Value"
                                                    Text="{Binding BatteryTimeRemainingString}" />
-                                        <TextBlock Grid.Column="2" Classes="Unit" Text="h" />
+                                        <TextBlock Grid.Column="2" Classes="Unit" Text="h" IsVisible="{Binding HasBatteryTime}" />
                                     </Grid>
                                     <Grid Classes="KeyValue" ColumnDefinitions="*,Auto">
                                         <TextBlock Classes="Label" Text="Limit" ToolTip.Tip="Charge limit (80 %)" />
@@ -254,7 +261,12 @@
 
                         <!-- Fan control (visibility driven by MainWindow) -->
                         <StackPanel x:Name="FanControlPanel">
-                            <TextBlock Text="FAN CONTROL" Classes="CardTitle" Margin="0 0 0 8" />
+                            <!-- Title + "Edit curve", available in every mode (also Quiet: editing/saving is allowed) -->
+                            <Grid ColumnDefinitions="*,Auto" Margin="0 0 0 8">
+                                <TextBlock Text="FAN CONTROL" Classes="CardTitle" VerticalAlignment="Center" />
+                                <Button x:Name="EditFanCurveButton" Grid.Column="1" Content="EDIT CURVE" Classes="Compact"
+                                        ToolTip.Tip="Open the fan curve editor" />
+                            </Grid>
 
                             <UniformGrid Rows="1">
                                 <RadioButton x:Name="AutoFanSpeedRadioButton" GroupName="FanModeGroup" IsChecked="True"
@@ -271,15 +283,11 @@
                             <TextBlock x:Name="ManualDisabledInfoText" Classes="Hint" Margin="0 8 0 0" IsVisible="False"
                                        Text="Fan control paused in Quiet" />
 
-                            <!-- Curve: one-line live summary + editor, only while CURVE is selected -->
-                            <Grid Margin="0 12 0 0" ColumnDefinitions="*,Auto"
-                                  IsVisible="{Binding ElementName=CurveFanSpeedRadioButton, Path=IsChecked}">
-                                <TextBlock x:Name="FanCurveSummaryText" Classes="Hint" VerticalAlignment="Center"
-                                           TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Text="—"
-                                           ToolTip.Tip="Live output of the daemon's curve engine" />
-                                <Button x:Name="EditFanCurveButton" Grid.Column="1" Content="EDIT CURVE"
-                                        Margin="12 0 0 0" />
-                            </Grid>
+                            <!-- Curve: one-line live summary, only while CURVE is selected -->
+                            <TextBlock x:Name="FanCurveSummaryText" Classes="Hint" Margin="0 12 0 0"
+                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Text="—"
+                                       ToolTip.Tip="Live output of the daemon's curve engine"
+                                       IsVisible="{Binding ElementName=CurveFanSpeedRadioButton, Path=IsChecked}" />
 
                             <!-- Manual sliders: only while MANUAL is selected -->
                             <Grid Margin="0 12 0 0" ColumnDefinitions="*,Auto" RowDefinitions="Auto,8,Auto"

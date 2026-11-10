@@ -35,9 +35,32 @@ public class FanCurveEditor : Control
     private int _dragIndex = -1;
     private bool _editGpu;
     private int _selectedIndex = -1;
+    private IPointer? _capturedPointer;
 
     /// <summary>Raised whenever the user changes a point.</summary>
     public event EventHandler? CurveChanged;
+
+    /// <summary>Raised when the selected point (or the point count) changes; used to enable "−".</summary>
+    public event EventHandler? SelectionChanged;
+
+    /// <summary>True when the selected point can be removed (a point is selected and more than 2 remain).</summary>
+    public bool CanRemoveSelected => _selectedIndex >= 0 && _selectedIndex < Active.Count &&
+                                     Active.Count > FanCurve.MinPoints;
+
+    private void SetSelected(int index)
+    {
+        if (_selectedIndex == index) return;
+        _selectedIndex = index;
+        SelectionChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void EndDrag()
+    {
+        _dragIndex = -1;
+        var pointer = _capturedPointer;
+        _capturedPointer = null;
+        pointer?.Capture(null);
+    }
 
     public FanCurve Curve
     {
@@ -45,8 +68,8 @@ public class FanCurveEditor : Control
         set
         {
             _curve = value;
-            _selectedIndex = -1;
-            _dragIndex = -1;
+            EndDrag();
+            SetSelected(-1);
             InvalidateVisual();
         }
     }
@@ -58,7 +81,8 @@ public class FanCurveEditor : Control
         set
         {
             _editGpu = value;
-            _selectedIndex = -1;
+            EndDrag();
+            SetSelected(-1);
             InvalidateVisual();
         }
     }
@@ -271,7 +295,7 @@ public class FanCurveEditor : Control
         var minP = Math.Max(1, index > 0 ? pts[index - 1][1] : 1);
         var maxP = index < pts.Count ? pts[index][1] : 100;
         pts.Insert(index, new[] { temp, Math.Clamp(pct, minP, Math.Max(minP, maxP)) });
-        _selectedIndex = index;
+        SetSelected(index);
         RaiseChanged();
         return index;
     }
@@ -296,14 +320,16 @@ public class FanCurveEditor : Control
         return AddPoint(t, p) >= 0;
     }
 
-    /// <summary>"−" button / right-click: removes a point (the selected one by default), keeping ≥ 2.</summary>
+    /// <summary>"−" button (selected point) / right-click (point under the cursor); keeps ≥ 2 points.
+    /// Never removes anything implicitly when no point is selected.</summary>
     public bool RemovePoint(int index = -1)
     {
         var pts = Active;
-        if (index < 0) index = _selectedIndex >= 0 ? _selectedIndex : pts.Count - 2;
+        if (index < 0) index = _selectedIndex;
         if (pts.Count <= FanCurve.MinPoints || index < 0 || index >= pts.Count) return false;
+        EndDrag(); // indices shift: never keep dragging a stale index
         pts.RemoveAt(index);
-        _selectedIndex = -1;
+        SetSelected(-1);
         RaiseChanged();
         return true;
     }
@@ -333,7 +359,8 @@ public class FanCurveEditor : Control
         if (hit >= 0)
         {
             _dragIndex = hit;
-            _selectedIndex = hit;
+            SetSelected(hit);
+            _capturedPointer = e.Pointer;
             e.Pointer.Capture(this);
             InvalidateVisual();
         }
@@ -343,7 +370,7 @@ public class FanCurveEditor : Control
         }
         else
         {
-            _selectedIndex = -1;
+            SetSelected(-1);
             InvalidateVisual();
         }
 
@@ -365,8 +392,7 @@ public class FanCurveEditor : Control
     {
         base.OnPointerReleased(e);
         if (_dragIndex < 0) return;
-        _dragIndex = -1;
-        e.Pointer.Capture(null);
+        EndDrag();
         InvalidateVisual();
         e.Handled = true;
     }
@@ -375,6 +401,7 @@ public class FanCurveEditor : Control
     {
         base.OnPointerCaptureLost(e);
         _dragIndex = -1;
+        _capturedPointer = null;
         InvalidateVisual();
     }
 }

@@ -83,6 +83,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private readonly Dictionary<string, ComboBox> _ppdToSystemCombos = new(StringComparer.OrdinalIgnoreCase);
     private bool _profilePollInFlight;
     private bool? _fanControlPaused; // null = daemon does not report it (older versions)
+
+    // v7.1: auto-reconnect with back-off (2, 4, 8, 15 s)
+    private TimeSpan _reconnectDelay = TimeSpan.FromSeconds(2);
+    private DateTime _nextReconnectAt = DateTime.MinValue;
+
+    // v7.1: protect unapplied MANUAL input from reloads
+    private bool _fanInputDirty;
+    private DateTime _manualSelectedAt = DateTime.MinValue;
+    private PersistenceInfo? _persistence;
+
+    // v7.1: profile clicks during an in-flight change are queued (latest wins)
+    private string? _queuedProfile;
+
+    // v7.1: power-menu mapping editor dirty state
+    private bool _ppdDirty;
+    private bool _renderingPpd;
     private bool _powerdReconciling;
 
     // v5: fan curve + persistence
@@ -338,6 +354,23 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (_maxFanSpeedRadioButton != null) _maxFanSpeedRadioButton.Click += MaxFanSpeedRadioButton_OnClick;
         if (_manualFanSpeedRadioButton != null) _manualFanSpeedRadioButton.Click += ManualFanControlRadioBox_Click;
         if (_curveFanSpeedRadioButton != null) _curveFanSpeedRadioButton.Click += CurveFanSpeedRadioButton_OnClick;
+
+        // Limits unknown when the daemon started with the dGPU asleep: re-query once it is awake (rate-limited in Dashboard).
+        if (_dashboard != null)
+            _dashboard.GpuLimitsNeeded += async (_, _) =>
+            {
+                if (_isConnected) await RefreshGpuPowerAsync();
+            };
+
+        foreach (var name in new[]
+                 {
+                     "PpdAcPowerSaverCombo", "PpdAcBalancedCombo", "PpdAcPerformanceCombo",
+                     "PpdBatPowerSaverCombo", "PpdBatBalancedCombo", "PpdBatPerformanceCombo"
+                 })
+        {
+            var combo = FindInScopes<ComboBox>(name);
+            if (combo != null) combo.SelectionChanged += PpdCombo_SelectionChanged;
+        }
         if (_editFanCurveButton != null) _editFanCurveButton.Click += EditFanCurveButton_OnClick;
         if (_cpuFanSlider != null) _cpuFanSlider.PropertyChanged += CpuFanSlider_ValueChanged;
         if (_gpuFanSlider != null) _gpuFanSlider.PropertyChanged += GpuFanSlider_ValueChanged;
@@ -391,7 +424,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             Console.Error.WriteLine($"[{context}] {ex}");
             RefreshDaemonStatusChip();
-            ShowStatus($"{context}: {ex.Message}", true);
+            ShowStatus(ex is IOException or TimeoutException && !_client.IsConnected
+                ? $"Daemon offline — {context.ToLowerInvariant()} not applied"
+                : $"{context}: {ex.Message}", true);
         }
 
         return false;
@@ -744,65 +779,79 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (_applyingSettings || sender is not RadioButton button || button.Tag is not string profile) return;
 
+        if (_profileChangeInFlight)
+        {
+            // Don't drop the click: remember the latest one and apply it when the current change ends.
+            _queuedProfile = profile;
+            button.IsChecked = true;
+            return;
+        }
+
         if (string.Equals(profile, _currentProfile, StringComparison.OrdinalIgnoreCase))
         {
             button.IsChecked = true;
             return;
         }
 
-        if (_profileChangeInFlight)
-        {
-            SelectProfileButton(_currentProfile);
-            return;
-        }
-
         _profileChangeInFlight = true;
-        var previous = _currentProfile;
-
         try
         {
-            var ok = await RunSafe(async () =>
+            var next = profile;
+            while (next != null)
             {
-                var result = await _client.SetThermalProfileAsync(profile);
-                EnsureSuccess(result, $"Thermal profile '{profile}'");
-
-                _currentProfile = profile;
-                if (_settings?.ThermalProfile != null) _settings.ThermalProfile.Current = profile;
-                UpdateProfileInfoText(profile);
-                UpdateFanModeAvailability();
-
-                // Quiet: the daemon pauses fan control (firmware auto) and resumes the saved mode
-                // when leaving Quiet. Show that right away; the settings re-read below confirms it.
-                if (string.Equals(profile, QuietProfile, StringComparison.OrdinalIgnoreCase))
-                {
-                    _fanControlPaused = true;
-                    _isManualFanControl = false;
-                    SelectFanModeRadio("auto");
-                }
-
-                UpdateFanModeAvailability();
-
-                ShowStatus($"Thermal profile: {GetProfileInfo(profile).Label}", false);
-            }, "Thermal profile");
-
-            if (!ok)
-            {
-                // Revert to what the firmware is really using.
-                _currentProfile = previous;
-                SelectProfileButton(previous);
-                UpdateProfileInfoText(previous);
-                UpdateFanModeAvailability();
-            }
-
-            if (_client.IsConnected)
-            {
-                await Task.Delay(800);
-                await ReloadSettingsQuietlyAsync();
+                _queuedProfile = null;
+                if (!string.Equals(next, _currentProfile, StringComparison.OrdinalIgnoreCase))
+                    await ChangeProfileOnceAsync(next);
+                next = _queuedProfile;
             }
         }
         finally
         {
             _profileChangeInFlight = false;
+        }
+
+        // Re-read after the daemon settled (fan pause in Quiet, resumed fan mode, ...). Not part of the
+        // in-flight window, so clicks during this delay start a new change right away.
+        if (_client.IsConnected)
+        {
+            await Task.Delay(800);
+            if (!_profileChangeInFlight) await ReloadSettingsQuietlyAsync();
+        }
+    }
+
+    /// <summary>Sends one thermal-profile change; on failure reverts the selection to the real profile.</summary>
+    private async Task ChangeProfileOnceAsync(string profile)
+    {
+        var previous = _currentProfile;
+        var ok = await RunSafe(async () =>
+        {
+            var result = await _client.SetThermalProfileAsync(profile);
+            EnsureSuccess(result, $"Thermal profile '{profile}'");
+
+            _currentProfile = profile;
+            if (_settings?.ThermalProfile != null) _settings.ThermalProfile.Current = profile;
+            UpdateProfileInfoText(profile);
+
+            // Quiet: the daemon pauses fan control (firmware auto) and resumes the saved mode
+            // when leaving Quiet. Show that right away; the settings re-read confirms it.
+            if (string.Equals(profile, QuietProfile, StringComparison.OrdinalIgnoreCase))
+            {
+                _fanControlPaused = true;
+                _isManualFanControl = false;
+                _fanInputDirty = false;
+                SelectFanModeRadio("auto");
+            }
+
+            UpdateFanModeAvailability();
+            ShowStatus($"Thermal profile: {GetProfileInfo(profile).Label}", false);
+        }, "Thermal profile");
+
+        if (!ok)
+        {
+            _currentProfile = previous;
+            SelectProfileButton(_queuedProfile ?? previous);
+            UpdateProfileInfoText(previous);
+            UpdateFanModeAvailability();
         }
     }
 
@@ -863,8 +912,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (_settings == null) return;
 
-        var cpuSpeed = ApplyFanSpeed(_settings.FanSpeed?.Cpu, ref _cpuFanSpeed, _cpuFanSlider, _cpuFanTextBlock);
-        var gpuSpeed = ApplyFanSpeed(_settings.FanSpeed?.Gpu, ref _gpuFanSpeed, _gpuFanSlider, _gpuFanTextBlock);
+        var cpuSpeed = ParseFanSpeed(_settings.FanSpeed?.Cpu);
+        var gpuSpeed = ParseFanSpeed(_settings.FanSpeed?.Gpu);
 
         // Newer daemons report fan_mode (incl. "curve"); older ones only the raw speeds.
         var mode = (_settings.FanMode ?? "").Trim().ToLowerInvariant();
@@ -874,8 +923,33 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 : "manual";
 
         _currentFanMode = mode;
+
+        // The user has MANUAL open with unapplied input (or just selected it): keep the radio and the
+        // sliders, unless the daemon itself is in manual mode with real values and nothing was edited.
+        var pendingManual = _manualFanSpeedRadioButton?.IsChecked == true &&
+                            (_fanInputDirty || DateTime.UtcNow - _manualSelectedAt < TimeSpan.FromSeconds(5));
+        var daemonManualWithValues = mode == "manual" && (cpuSpeed > 0 || gpuSpeed > 0);
+        if (pendingManual && !(daemonManualWithValues && !_fanInputDirty))
+            return;
+
+        // Sliders follow the daemon only when it reports explicit speeds (manual / max);
+        // in auto / curve they keep the last manual values instead of dropping to 0 / "AUTO".
+        if (mode is "manual" or "max")
+        {
+            ApplyFanSpeed(cpuSpeed.ToString(Inv), ref _cpuFanSpeed, _cpuFanSlider, _cpuFanTextBlock);
+            ApplyFanSpeed(gpuSpeed.ToString(Inv), ref _gpuFanSpeed, _gpuFanSlider, _gpuFanTextBlock);
+        }
+
+        _fanInputDirty = false;
         _isManualFanControl = mode == "manual";
         SelectFanModeRadio(mode);
+    }
+
+    private static int ParseFanSpeed(string? value)
+    {
+        return int.TryParse((value ?? "0").Trim(), NumberStyles.Integer, Inv, out var speed)
+            ? Math.Clamp(speed, 0, 100)
+            : 0;
     }
 
     private void SelectFanModeRadio(string mode)
@@ -1180,7 +1254,21 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         // Only reveals the sliders; nothing is sent until "APPLY".
         _isManualFanControl = true;
+        _manualSelectedAt = DateTime.UtcNow;
         SetRadioButton(_manualFanSpeedRadioButton, true);
+
+        // Coming from auto (0,0): never start the sliders at 0 / "AUTO". Use the last saved manual
+        // values for the current power source, else 50 %.
+        if (_cpuFanSpeed == 0 && _gpuFanSpeed == 0)
+        {
+            var saved = _persistence == null ? null
+                : _persistence.PowerSource == "battery" ? _persistence.Battery.FanManual : _persistence.Ac.FanManual;
+            var cpu = saved is { Length: >= 2 } && saved[0] > 0 ? saved[0] : 50;
+            var gpu = saved is { Length: >= 2 } && saved[1] > 0 ? saved[1] : 50;
+            if (_cpuFanSlider != null) _cpuFanSlider.Value = cpu; else _cpuFanSpeed = cpu;
+            if (_gpuFanSlider != null) _gpuFanSlider.Value = gpu; else _gpuFanSpeed = gpu;
+            _fanInputDirty = true;
+        }
     }
 
     private void CpuFanSlider_ValueChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
@@ -1188,6 +1276,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (e.Property != Slider.ValueProperty) return;
         _cpuFanSpeed = Convert.ToInt32(e.NewValue, Inv);
         SetText(_cpuFanTextBlock, FormatFanSpeed(_cpuFanSpeed));
+        if (!_applyingSettings && _manualFanSpeedRadioButton?.IsChecked == true) _fanInputDirty = true;
     }
 
     private void GpuFanSlider_ValueChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
@@ -1195,6 +1284,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (e.Property != Slider.ValueProperty) return;
         _gpuFanSpeed = Convert.ToInt32(e.NewValue, Inv);
         SetText(_gpuFanTextBlock, FormatFanSpeed(_gpuFanSpeed));
+        if (!_applyingSettings && _manualFanSpeedRadioButton?.IsChecked == true) _fanInputDirty = true;
     }
 
     private async void SetManualSpeedButton_OnClick(object? sender, RoutedEventArgs e)
@@ -1214,6 +1304,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                     : _cpuFanSpeed >= 100 && _gpuFanSpeed >= 100 ? "max"
                     : "manual";
                 SelectFanModeRadio(_currentFanMode);
+                _fanInputDirty = false;
                 ShowStatus($"Fans: CPU {FormatFanSpeed(_cpuFanSpeed)} · GPU {FormatFanSpeed(_gpuFanSpeed)}", false);
             });
         }
@@ -1233,6 +1324,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _isManualFanControl = false;
             _currentFanMode = "auto";
             ShowStatus("Fans: automatic", false);
+            _fanInputDirty = false;
         });
         if (!ok) SelectFanModeRadio(previous);
     }
@@ -1246,6 +1338,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _isManualFanControl = false;
             _currentFanMode = "curve";
             ShowStatus("Fans: curve", false);
+            _fanInputDirty = false;
         });
         if (!ok) SelectFanModeRadio(previous);
         else await RefreshCurveSummaryAsync();
@@ -1307,6 +1400,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             EnsureSuccess(await _client.SetFanSpeedAsync(100, 100), "Max fan mode");
             _currentFanMode = "max";
+            _fanInputDirty = false;
 
             _cpuFanSpeed = 100;
             _gpuFanSpeed = 100;
@@ -1329,6 +1423,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         try
         {
             var info = await _client.GetPersistenceAsync();
+            _persistence = info;
             var toggle = FindInScopes<ToggleSwitch>("RestoreOnStartToggle");
             if (toggle != null) toggle.IsChecked = info.RestoreOnStart;
 
@@ -1409,8 +1504,53 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     // ------------------------------------------------------------------ external profile changes (v6)
 
+    /// <summary>
+    ///     Offline: try to reconnect quietly (no overlay / toast spam) with back-off 2, 4, 8 … 15 s.
+    ///     On success the header chip, overlay and all settings are refreshed.
+    /// </summary>
+    private async Task TryQuietReconnectAsync()
+    {
+        if (_reloadInFlight || DateTime.UtcNow < _nextReconnectAt) return;
+        _reloadInFlight = true;
+        try
+        {
+            if (await _client.ConnectAsync())
+            {
+                _isConnected = true;
+                _reconnectDelay = TimeSpan.FromSeconds(2);
+                _nextReconnectAt = DateTime.MinValue;
+                SetDaemonStatus(_client.State);
+                if (_daemonErrorGrid != null) _daemonErrorGrid.IsVisible = false;
+                await LoadSettingsAsync();
+                ShowStatus("Reconnected to the daemon", false);
+            }
+            else
+            {
+                SetDaemonStatus(_client.State);
+                _nextReconnectAt = DateTime.UtcNow + _reconnectDelay;
+                _reconnectDelay = TimeSpan.FromSeconds(Math.Min(15, _reconnectDelay.TotalSeconds * 2));
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Reconnect failed: {ex.Message}");
+            _nextReconnectAt = DateTime.UtcNow + _reconnectDelay;
+            _reconnectDelay = TimeSpan.FromSeconds(Math.Min(15, _reconnectDelay.TotalSeconds * 2));
+        }
+        finally
+        {
+            _reloadInFlight = false;
+        }
+    }
+
     private async Task PollThermalProfileAsync()
     {
+        if (!_isConnected)
+        {
+            await TryQuietReconnectAsync();
+            return;
+        }
+
         if (_profilePollInFlight || _profileChangeInFlight || _applyingSettings || !_isConnected || _settings == null ||
             !IsVisible || WindowState == WindowState.Minimized || !_client.IsFeatureAvailable("thermal_profile"))
             return;
@@ -1619,9 +1759,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
-    private void RenderPpdSync(PpdSyncInfo info)
+    private void PpdCombo_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        _ppdInfo = info;
+        if (_renderingPpd) return;
+        _ppdDirty = true;
+        SetVisible(FindInScopes<Control>("PpdUnsavedText"), true);
+    }
+
+    /// <summary>
+    ///     Renders status/toggle always; the mapping combos only when not dirty (or forced after Save /
+    ///     Restore defaults), so a quiet reload never throws away unsaved edits.
+    /// </summary>
+    private void RenderPpdSync(PpdSyncInfo info, bool forceMapping = false)
+    {
+        if (forceMapping) _ppdDirty = false;
+        SetVisible(FindInScopes<Control>("PpdUnsavedText"), _ppdDirty);
+        if (!_ppdDirty) _ppdInfo = info;
 
         SetText(FindInScopes<TextBlock>("PpdStatusText"), info.Available
             ? $"System profile: {PpdLabel(info.ActiveProfile)} · " +
@@ -1639,6 +1792,20 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         SetEnabled(FindInScopes<Button>("PpdSaveButton"), info.Available);
         SetEnabled(FindInScopes<Button>("PpdDefaultsButton"), info.Available);
 
+        if (_ppdDirty) return;
+        _renderingPpd = true;
+        try
+        {
+            RenderPpdMapping(info);
+        }
+        finally
+        {
+            _renderingPpd = false;
+        }
+    }
+
+    private void RenderPpdMapping(PpdSyncInfo info)
+    {
         // System -> Acer
         var acer = AcerChoices();
         string AcerLabel(string k) => GetProfileInfo(k).Label;
@@ -1669,6 +1836,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             label.Classes.Add("Label");
             var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
             FillCombo(combo, ppdKeys, PpdLabel, info.ToPpd.TryGetValue(profile, out var p) ? p : "balanced");
+            combo.SelectionChanged += PpdCombo_SelectionChanged;
             Grid.SetColumn(combo, 1);
 
             row.Children.Add(label);
@@ -1723,7 +1891,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             var result = await _client.SetPpdSyncAsync(null, toAcer, toPpd);
             EnsureSuccess(result, "Save power menu mapping");
-            RenderPpdSync(PpdSyncInfo.FromJson(result.Data));
+            RenderPpdSync(PpdSyncInfo.FromJson(result.Data), true);
             ShowStatus("Power menu mapping saved", false);
         }, "Power menu mapping");
     }
@@ -1734,7 +1902,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             var result = await _client.SetPpdSyncAsync(null, PpdSyncInfo.DefaultToAcer(), PpdSyncInfo.DefaultToPpd());
             EnsureSuccess(result, "Restore default mapping");
-            RenderPpdSync(PpdSyncInfo.FromJson(result.Data));
+            RenderPpdSync(PpdSyncInfo.FromJson(result.Data), true);
             ShowStatus("Default power menu mapping restored", false);
         }, "Power menu mapping");
     }
@@ -1770,16 +1938,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (sender is not CheckBox checkBox) return;
         var enabled = checkBox.IsChecked ?? false;
 
-        await RunDaemonAction("Battery limiter", async () =>
+        var ok = await RunDaemonAction("Battery limiter", async () =>
         {
             EnsureSuccess(await _client.SetBatteryLimiterAsync(enabled), "Battery limiter");
             _dashboard?.SetBatteryLimiterState(enabled);
         });
+        if (!ok) checkBox.IsChecked = !enabled;
     }
 
     private async void UsbChargingComboBox_OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_applyingSettings || !_isConnected || _usbChargingComboBox == null) return;
+        if (_applyingSettings || _usbChargingComboBox == null) return;
+
+        if (!_isConnected)
+        {
+            RevertUsbCharging();
+            ShowStatus("Daemon offline — USB charging not changed", true);
+            return;
+        }
 
         var level = _usbChargingComboBox.SelectedIndex switch
         {
@@ -1789,8 +1965,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _ => 0
         };
 
-        await RunDaemonAction("USB charging",
+        var ok = await RunDaemonAction("USB charging",
             async () => EnsureSuccess(await _client.SetUsbChargingAsync(level), "USB charging"));
+        if (!ok) RevertUsbCharging();
+    }
+
+    /// <summary>Puts the USB-charging combobox back to the last value the daemon reported.</summary>
+    private void RevertUsbCharging()
+    {
+        if (_usbChargingComboBox == null) return;
+        _applyingSettings = true;
+        try
+        {
+            _usbChargingComboBox.SelectedIndex = GetUsbChargingIndex(_settings?.UsbCharging);
+        }
+        finally
+        {
+            _applyingSettings = false;
+        }
     }
 
     // ------------------------------------------------------------------ keyboard
@@ -1803,10 +1995,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private async void ApplyKeyboardColorsButton_Click(object? sender, RoutedEventArgs e)
     {
-        await RunDaemonAction("Keyboard colours", async () =>
+        await RunDaemonAction("Keyboard colors", async () =>
         {
             if (_settings?.HasFourZoneKb != true && !AppState.DevMode)
-                throw new DaemonCommandException("This keyboard does not support per-zone colours.");
+                throw new DaemonCommandException("This keyboard does not support per-zone colors.");
 
             EnsureSuccess(await _client.SetPerZoneModeAsync(
                 ToRgbHex(_zone1ColorPicker?.Color ?? Color.Parse(DefaultZone1Color)),
@@ -1814,10 +2006,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 ToRgbHex(_zone3ColorPicker?.Color ?? Color.Parse(DefaultZone3Color)),
                 ToRgbHex(_zone4ColorPicker?.Color ?? Color.Parse(DefaultZone4Color)),
                 _keyboardBrightness
-            ), "Keyboard colours");
+            ), "Keyboard colors");
 
             SaveZonePresetFromUI();
-            ShowStatus("Keyboard colours applied", false);
+            ShowStatus("Keyboard colors applied", false);
         }, false);
     }
 
@@ -1843,7 +2035,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             {
                 var rgb = ToRgbHex(color);
                 EnsureSuccess(await _client.SetPerZoneModeAsync(rgb, rgb, rgb, rgb, _keyboardBrightness),
-                    "Static colour");
+                    "Static color");
             }
             else
             {
@@ -1862,24 +2054,27 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (sender is not CheckBox checkBox) return;
         var enabled = checkBox.IsChecked ?? false;
-        await RunDaemonAction("Backlight timeout",
+        var ok = await RunDaemonAction("Backlight timeout",
             async () => EnsureSuccess(await _client.SetBacklightTimeoutAsync(enabled), "Backlight timeout"));
+        if (!ok) checkBox.IsChecked = !enabled;
     }
 
     private async void LcdOverrideCheckBox_Click(object? sender, RoutedEventArgs e)
     {
         if (sender is not CheckBox checkBox) return;
         var enabled = checkBox.IsChecked ?? false;
-        await RunDaemonAction("LCD override",
+        var ok = await RunDaemonAction("LCD override",
             async () => EnsureSuccess(await _client.SetLcdOverrideAsync(enabled), "LCD override"));
+        if (!ok) checkBox.IsChecked = !enabled;
     }
 
     private async void BootSoundCheckBox_Click(object? sender, RoutedEventArgs e)
     {
         if (sender is not CheckBox checkBox) return;
         var enabled = checkBox.IsChecked ?? false;
-        await RunDaemonAction("Boot animation",
+        var ok = await RunDaemonAction("Boot animation",
             async () => EnsureSuccess(await _client.SetBootAnimationSoundAsync(enabled), "Boot animation"));
+        if (!ok) checkBox.IsChecked = !enabled;
     }
 
     // ------------------------------------------------------------------ keyboard helpers

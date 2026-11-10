@@ -33,7 +33,7 @@
         <!-- Off-white ink -->
         <Color x:Key="InkColor">#ECE7DD</Color>
         <Color x:Key="InkSecondaryColor">#B8B2A7</Color>
-        <Color x:Key="InkMutedColor">#77736C</Color>
+        <Color x:Key="InkMutedColor">#8A857D</Color>
         <Color x:Key="InkDisabledColor">#4A4843</Color>
         <!-- Single accent + status -->
         <Color x:Key="AccentColor">#E8F23A</Color>
@@ -52,7 +52,7 @@
         <SolidColorBrush x:Key="InkBrush" Color="#ECE7DD" />
         <SolidColorBrush x:Key="InkHoverBrush" Color="#F7F4EE" />
         <SolidColorBrush x:Key="InkSecondaryBrush" Color="#B8B2A7" />
-        <SolidColorBrush x:Key="InkMutedBrush" Color="#77736C" />
+        <SolidColorBrush x:Key="InkMutedBrush" Color="#8A857D" />
         <SolidColorBrush x:Key="InkDisabledBrush" Color="#4A4843" />
         <!-- Off-white strokes / icons at reduced opacity -->
         <SolidColorBrush x:Key="Ink08Brush" Color="#14ECE7DD" />
@@ -103,7 +103,7 @@
         <SolidColorBrush x:Key="TabItemHeaderBackgroundSelected" Color="#14ECE7DD" />
         <SolidColorBrush x:Key="TabItemHeaderBackgroundSelectedPointerOver" Color="#14ECE7DD" />
         <SolidColorBrush x:Key="TabItemHeaderBackgroundSelectedPressed" Color="#24ECE7DD" />
-        <SolidColorBrush x:Key="TabItemHeaderForegroundUnselected" Color="#77736C" />
+        <SolidColorBrush x:Key="TabItemHeaderForegroundUnselected" Color="#8A857D" />
         <SolidColorBrush x:Key="TabItemHeaderForegroundUnselectedPointerOver" Color="#ECE7DD" />
         <SolidColorBrush x:Key="TabItemHeaderForegroundUnselectedPressed" Color="#ECE7DD" />
         <SolidColorBrush x:Key="TabItemHeaderForegroundSelected" Color="#ECE7DD" />
@@ -199,7 +199,7 @@
         <SolidColorBrush x:Key="ComboBoxBorderBrushDisabled" Color="#2A2E33" />
         <SolidColorBrush x:Key="ComboBoxForeground" Color="#ECE7DD" />
         <SolidColorBrush x:Key="ComboBoxForegroundDisabled" Color="#4A4843" />
-        <SolidColorBrush x:Key="ComboBoxPlaceHolderForeground" Color="#77736C" />
+        <SolidColorBrush x:Key="ComboBoxPlaceHolderForeground" Color="#8A857D" />
         <SolidColorBrush x:Key="ComboBoxDropDownGlyphForeground" Color="#B8B2A7" />
         <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#171A1E" />
         <SolidColorBrush x:Key="ComboBoxDropDownBorderBrush" Color="#3A3F45" />
@@ -239,7 +239,7 @@
         <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#99ECE7DD" />
         <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#E8F23A" />
         <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="#2A2E33" />
-        <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#77736C" />
+        <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#8A857D" />
         <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#66E8F23A" />
 
         <!-- ============================================================ Control themes -->

@@ -254,8 +254,8 @@
                                 <StackPanel>
                                     <Grid Classes="CardHeader" ColumnDefinitions="Auto,*">
                                         <StackPanel Grid.Column="1">
-                                            <TextBlock Text="ZONE COLOURS" Classes="CardTitle" />
-                                            <TextBlock Text="Static colour for each of the four keyboard zones"
+                                            <TextBlock Text="ZONE COLORS" Classes="CardTitle" />
+                                            <TextBlock Text="Static color for each of the four keyboard zones"
                                                        Classes="CardCaption" />
                                         </StackPanel>
                                     </Grid>
@@ -304,7 +304,7 @@
                                         </local:HudPanel>
                                     </Grid>
 
-                                    <Button x:Name="ApplyKeyboardColorsButton" Content="APPLY ZONE COLOURS"
+                                    <Button x:Name="ApplyKeyboardColorsButton" Content="APPLY ZONE COLORS"
                                             Classes="Primary" HorizontalAlignment="Left" Margin="0 16 0 0" />
                                 </StackPanel>
                             </local:HudPanel>
@@ -344,7 +344,7 @@
                                             <TextBlock x:Name="LightSpeedTextBlock" Text="5" />
                                         </local:HudPanel>
 
-                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="COLOUR" Classes="FieldLabel" />
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="COLOR" Classes="FieldLabel" />
                                         <ColorPicker x:Name="LightEffectColorPicker" Grid.Row="2" Grid.Column="1"
                                                      IsAlphaEnabled="False" HexInputAlphaPosition="Trailing"
                                                      Color="#FFFF01" HorizontalAlignment="Left"
@@ -521,6 +521,8 @@
                                                 Click="PpdSaveButton_OnClick" />
                                         <Button x:Name="PpdDefaultsButton" Content="RESTORE DEFAULTS"
                                                 Click="PpdDefaultsButton_OnClick" />
+                                        <TextBlock x:Name="PpdUnsavedText" Classes="Hint" VerticalAlignment="Center"
+                                                   Margin="8 0 0 0" Text="Unsaved changes" IsVisible="False" />
                                     </StackPanel>
                                 </StackPanel>
                             </local:HudPanel>
@@ -647,7 +649,7 @@
                     <Grid ColumnDefinitions="Auto,*">
                         <material:MaterialIcon Kind="LanDisconnect" Classes="Danger"
                                                Width="22" Height="22" VerticalAlignment="Center" />
-                        <TextBlock x:Name="DaemonErrorTitle" Grid.Column="1" Text="DAEMON OFFLINE"
+                        <TextBlock x:Name="DaemonErrorTitle" Grid.Column="1" Text="CONNECTING…"
                                    Margin="12 0 0 0" Classes="PageTitle" VerticalAlignment="Center" />
                     </Grid>
                     <Border Classes="Rule" Margin="0 8 0 8" />

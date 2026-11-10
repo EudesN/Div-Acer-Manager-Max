@@ -70,8 +70,8 @@ public sealed class DaemonResult
 public sealed class DaemonPermissionException : Exception
 {
     public const string UserMessage =
-        "Sem permissão para acessar o daemon. Adicione seu usuário ao grupo 'damx' " +
-        "(sudo usermod -aG damx $USER) e faça logout/login.";
+        "No permission to access the daemon. Add your user to the 'damx' group " +
+        "(sudo usermod -aG damx $USER) and log out/in.";
 
     public DaemonPermissionException(Exception? inner = null) : base(UserMessage, inner)
     {

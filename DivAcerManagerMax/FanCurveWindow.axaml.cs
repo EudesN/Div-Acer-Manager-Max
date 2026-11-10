@@ -35,8 +35,21 @@ public partial class FanCurveWindow : Window
         if (editor != null)
         {
             editor.Curve = _curve;
-            editor.CurveChanged += (_, _) => ValidateAndShow();
+            editor.CurveChanged += (_, _) =>
+            {
+                ValidateAndShow();
+                UpdateRemoveButton();
+            };
+            editor.SelectionChanged += (_, _) => UpdateRemoveButton();
         }
+
+        UpdateRemoveButton();
+
+        // Never close while Apply/Save is talking to the daemon.
+        Closing += (_, e) =>
+        {
+            if (_busy) e.Cancel = true;
+        };
 
         var hysteresis = this.FindControl<Slider>("HysteresisSlider");
         if (hysteresis != null) hysteresis.PropertyChanged += OnSliderChanged;
@@ -236,7 +249,15 @@ public partial class FanCurveWindow : Window
     private void RemovePointButton_OnClick(object? sender, RoutedEventArgs e)
     {
         if (Editor?.RemovePoint() != true)
-            ShowError("A curve needs at least 2 points.");
+            ShowError("Select a point first (a curve needs at least 2 points).");
+        UpdateRemoveButton();
+    }
+
+    /// <summary>"−" only works on a selected point (no implicit removal).</summary>
+    private void UpdateRemoveButton()
+    {
+        var button = this.FindControl<Button>("RemovePointButton");
+        if (button != null) button.IsEnabled = Editor?.CanRemoveSelected == true;
     }
 
     // ------------------------------------------------------------------ actions
@@ -272,7 +293,9 @@ public partial class FanCurveWindow : Window
 
             Saved = true;
             Applied = activate || result.GetDataBool("active");
+            _busy = false; // allow the Closing handler to let us go
             Close();
+            return;
         }
         catch (Exception ex)
         {
@@ -287,7 +310,7 @@ public partial class FanCurveWindow : Window
 
     private void SetButtonsEnabled(bool enabled)
     {
-        foreach (var name in new[] { "CurveSaveButton", "CurveApplyButton" })
+        foreach (var name in new[] { "CurveSaveButton", "CurveApplyButton", "CurveCancelButton" })
         {
             var button = this.FindControl<Button>(name);
             if (button != null) button.IsEnabled = enabled;

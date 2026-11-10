@@ -184,6 +184,11 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
     private double _nvPowerDraw = double.NaN;
     private double _nvPowerLimit = double.NaN;
 
+    // nvidia-smi back-off state (touched only by the single in-flight refresh)
+    private int _gpuIdleSamples;
+    private DateTime _nextGpuQueryAt = DateTime.MinValue;
+    private double _lastNvTemp = double.NaN, _lastNvUsage = double.NaN, _lastNvDraw = double.NaN, _lastNvLimit = double.NaN;
+
     /// <summary>Static limits from the daemon (get_gpu_power_info), used for the bar scale and Boost tag.</summary>
     public void SetGpuPowerLimits(double? defaultLimitW, double? maxLimitW)
     {
@@ -211,9 +216,27 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
     // the compiled bindings in Dashboard.axaml use it).
     public new event PropertyChangedEventHandler? PropertyChanged;
 
+    /// <summary>
+    ///     Raised (at most once per 30 s) when the dGPU is seen awake but the static power limits are
+    ///     still unknown (e.g. the daemon started while it slept). MainWindow re-queries get_gpu_power_info.
+    /// </summary>
+    public event EventHandler? GpuLimitsNeeded;
+
+    private DateTime _lastLimitsRequest = DateTime.MinValue;
+    private volatile bool _limiterOn;
+    private string _batteryTimeLabel = "Remaining";
+    private bool _hasBatteryTime;
+
+    /// <summary>"Remaining" (discharging) / "To full" / "To limit" (charging with the 80 % limiter).</summary>
+    public string BatteryTimeLabel { get => _batteryTimeLabel; set => SetProperty(ref _batteryTimeLabel, value); }
+
+    /// <summary>False when no estimate is available: the value shows "—" without the "h" unit.</summary>
+    public bool HasBatteryTime { get => _hasBatteryTime; set => SetProperty(ref _hasBatteryTime, value); }
+
     /// <summary>Called by MainWindow after reading settings from the daemon.</summary>
     public void SetBatteryLimiterState(bool? enabled)
     {
+        _limiterOn = enabled == true;
         BatteryLimiterText = enabled switch
         {
             true => "On · 80%",
@@ -363,6 +386,7 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
         data.BatteryPercentage = battery.percentage;
         data.BatteryStatus = battery.status;
         data.BatteryTimeRemainingHours = battery.timeRemaining;
+        data.BatteryTimeKind = battery.timeKind;
         return data;
     }
 
@@ -405,6 +429,11 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
                 GpuStateText = "Core temperature";
                 if (validTemp) _lastGpuTemp = m.GpuTemp;
                 ApplyGpuPower(m.GpuPowerDraw, m.GpuPowerLimit);
+                if (_defaultLimitW == null && DateTime.UtcNow - _lastLimitsRequest > TimeSpan.FromSeconds(30))
+                {
+                    _lastLimitsRequest = DateTime.UtcNow;
+                    GpuLimitsNeeded?.Invoke(this, EventArgs.Empty);
+                }
             }
 
             if (_hasBatteryInternal)
@@ -414,6 +443,8 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
                 BatteryLevel = m.BatteryPercentage;
                 BatteryStatus = string.IsNullOrWhiteSpace(m.BatteryStatus) ? "Unknown" : m.BatteryStatus;
                 BatteryTimeRemainingString = FormatHoursMinutes(m.BatteryTimeRemainingHours);
+                HasBatteryTime = BatteryTimeRemainingString != Dash;
+                BatteryTimeLabel = m.BatteryTimeKind;
             }
 
             UpdateFanAnimationState();
@@ -586,7 +617,9 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
     {
         if (_nvidiaPciPath == null) return false;
         var status = ReadTrim(Path.Combine(_nvidiaPciPath, "power", "runtime_status"));
-        return string.Equals(status, "suspended", StringComparison.OrdinalIgnoreCase);
+        // "suspending" counts as asleep too: a query now would abort the transition and wake the GPU.
+        return string.Equals(status, "suspended", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(status, "suspending", StringComparison.OrdinalIgnoreCase);
     }
 
     private string GetGpuName()
@@ -857,7 +890,7 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
         {
             new()
             {
-                LabelsPaint = new SolidColorPaint(new SKColor(0x77, 0x73, 0x6C)),
+                LabelsPaint = new SolidColorPaint(new SKColor(0x8A, 0x85, 0x7D)),
                 TextSize = 10,
                 Labeler = value => value.ToString("0", CultureInfo.InvariantCulture) + "°",
                 SeparatorsPaint = new SolidColorPaint(new SKColor(0x1C, 0x1F, 0x23)) { StrokeThickness = 1 }
@@ -1068,7 +1101,20 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
         // Never spawn nvidia-smi while the dGPU is runtime-suspended: it would wake it up
         // (and keep it awake on battery) just to draw a number.
         if (IsNvidiaSuspended())
+        {
+            _gpuIdleSamples = 0;
+            _nextGpuQueryAt = DateTime.MinValue;
             return (double.NaN, double.NaN, true);
+        }
+
+        // Back-off: after 3 consecutive 0 % samples query only every 10 s (each nvidia-smi call keeps the
+        // dGPU awake for a while; idle it can runtime-suspend). Resume 2 s polling once it is busy again.
+        if (DateTime.UtcNow < _nextGpuQueryAt)
+        {
+            _nvPowerDraw = _lastNvDraw;
+            _nvPowerLimit = _lastNvLimit;
+            return (_lastNvTemp, _lastNvUsage, false);
+        }
 
         // ONE invocation for everything (contract v2): temperature, utilization, power draw and the
         // enforced limit (Dynamic Boost moves it between default and max). "[N/A]" -> NaN.
@@ -1083,9 +1129,22 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
             return parts.Length > i && double.TryParse(parts[i], NumberStyles.Float, Inv, out var v) ? v : double.NaN;
         }
 
-        _nvPowerDraw = Field(2);
-        _nvPowerLimit = Field(3);
-        return (Field(0), Field(1), false);
+        _nvPowerDraw = _lastNvDraw = Field(2);
+        _nvPowerLimit = _lastNvLimit = Field(3);
+        _lastNvTemp = Field(0);
+        _lastNvUsage = Field(1);
+
+        if (_lastNvUsage == 0)
+        {
+            if (++_gpuIdleSamples >= 3) _nextGpuQueryAt = DateTime.UtcNow.AddSeconds(10);
+        }
+        else
+        {
+            _gpuIdleSamples = 0;
+            _nextGpuQueryAt = DateTime.MinValue;
+        }
+
+        return (_lastNvTemp, _lastNvUsage, false);
     }
 
     private (double temperature, double usage, bool asleep) GetAmdGpuMetrics()
@@ -1360,15 +1419,16 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
         }
     }
 
-    private (int percentage, string status, double timeRemaining) GetBatteryInfo()
+    private (int percentage, string status, double timeRemaining, string timeKind) GetBatteryInfo()
     {
-        if (!_hasBatteryInternal) return (0, "No Battery", double.NaN);
+        if (!_hasBatteryInternal) return (0, "No Battery", double.NaN, "Remaining");
 
         try
         {
             var percentage = 0;
             var status = "Unknown";
             var timeRemaining = double.NaN;
+            var timeKind = "Remaining";
 
             if (_systemInfoPaths.TryGetValue("capacity", out var capacityPath) &&
                 int.TryParse(ReadTrim(capacityPath), NumberStyles.Integer, Inv, out var capacity))
@@ -1386,16 +1446,27 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
                 powerNow > 0)
             {
                 if (status == "Discharging")
+                {
                     timeRemaining = energyNow / powerNow;
+                }
                 else if (status == "Charging")
-                    timeRemaining = Math.Max(0, energyFull - energyNow) / powerNow;
+                {
+                    // With the 80 % charge limiter on, charging stops at 80 % of energy_full.
+                    var target = _limiterOn && energyNow < 0.8 * energyFull ? 0.8 * energyFull : energyFull;
+                    timeKind = target < energyFull ? "To limit" : "To full";
+                    timeRemaining = Math.Max(0, target - energyNow) / powerNow;
+                }
+            }
+            else if (status == "Charging")
+            {
+                timeKind = _limiterOn ? "To limit" : "To full";
             }
 
-            return (percentage, status, timeRemaining);
+            return (percentage, status, timeRemaining, timeKind);
         }
         catch
         {
-            return (0, "Error", double.NaN);
+            return (0, "Error", double.NaN, "Remaining");
         }
     }
 
@@ -1520,6 +1591,7 @@ public partial class Dashboard : UserControl, INotifyPropertyChanged
         public int BatteryPercentage { get; set; }
         public string BatteryStatus { get; set; } = "Unknown";
         public double BatteryTimeRemainingHours { get; set; } = double.NaN;
+        public string BatteryTimeKind { get; set; } = "Remaining";
         public int CpuFanSpeedRPM { get; set; }
         public int GpuFanSpeedRPM { get; set; }
     }

@@ -19,7 +19,7 @@ public static class HudPalette
     public static readonly Color LineStrong = Color.FromRgb(0x3A, 0x3F, 0x45);
     public static readonly Color Ink = Color.FromRgb(0xEC, 0xE7, 0xDD);
     public static readonly Color InkSecondary = Color.FromRgb(0xB8, 0xB2, 0xA7);
-    public static readonly Color InkMuted = Color.FromRgb(0x77, 0x73, 0x6C);
+    public static readonly Color InkMuted = Color.FromRgb(0x8A, 0x85, 0x7D);
     public static readonly Color InkDisabled = Color.FromRgb(0x4A, 0x48, 0x43);
     public static readonly Color Accent = Color.FromRgb(0xE8, 0xF2, 0x3A);
     public static readonly Color Danger = Color.FromRgb(0xFF, 0x5A, 0x4E);

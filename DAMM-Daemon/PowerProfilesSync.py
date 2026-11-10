@@ -219,7 +219,9 @@ class PowerProfilesSync:
 
     def _run(self, args: List[str]):
         try:
-            return subprocess.run([self._busctl(), "--system", *args], capture_output=True, text=True,
+            # --auto-start=no: never D-Bus-activate a stopped power-profiles-daemon.
+            return subprocess.run([self._busctl(), "--system", "--auto-start=no", *args],
+                                  capture_output=True, text=True,
                                   timeout=BUSCTL_TIMEOUT, check=False)
         except (OSError, subprocess.TimeoutExpired) as e:
             log.debug(f"busctl {' '.join(args[:1])} failed: {e}")
@@ -344,20 +346,38 @@ class PowerProfilesSync:
         log.warning(f"No available Acer profile for ppd '{value}' on {source}")
         return None
 
+    def candidates(self, value: str, source: str) -> List[str]:
+        """Mapped profile then NEAREST_FALLBACK, limited to what the kernel offers."""
+        mapped = self.mapping["to_acer"].get(source, {}).get(value)
+        if mapped is None:
+            return []
+        choices = self.manager.get_thermal_profile_choices()
+        result = []
+        for candidate in (mapped, *NEAREST_FALLBACK):
+            if candidate in choices and candidate not in result:
+                result.append(candidate)
+        return result
+
     def _apply(self, value: str, source: str) -> bool:
         target = self.resolve_acer(value, source)
         if target is None:
             return False
         if self.manager.get_thermal_profile() == target:
             return True
+        chain = self.candidates(value, source)
         self._tls.from_ppd = True
         try:
-            ok = self.manager.user_set_thermal_profile(target)
+            for candidate in chain[chain.index(target):]:
+                # user path: the profile actually applied is the one persisted
+                if self.manager.user_set_thermal_profile(candidate):
+                    log.info(f"Applied Acer profile '{candidate}' for ppd '{value}' on {source}")
+                    return True
+                log.warning(f"Kernel rejected '{candidate}' for ppd '{value}' on {source} "
+                            f"({self.manager.last_error}); trying the next profile")
         finally:
             self._tls.from_ppd = False
-        if ok:
-            log.info(f"Applied Acer profile '{target}' for ppd '{value}' on {source}")
-        return ok
+        log.warning(f"No Acer profile could be applied for ppd '{value}' on {source}")
+        return False
 
     def on_ppd_profile(self, value: str, now: Optional[float] = None):
         """ActiveProfile observed (monitor signal or poll)."""
@@ -419,6 +439,14 @@ class PowerProfilesSync:
         self._proc_started = now
         self._buf = b""
 
+    @staticmethod
+    def _close_stdout(proc):
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()  # don't leak the pipe fd across monitor restarts
+        except Exception:
+            pass
+
     def _kill_monitor(self):
         proc, self._proc = self._proc, None
         if proc is None:
@@ -432,6 +460,7 @@ class PowerProfilesSync:
                 proc.wait(2)
             except Exception:
                 pass
+        self._close_stdout(proc)
 
     def _monitor_died(self, now: float):
         proc, self._proc = self._proc, None
@@ -441,6 +470,7 @@ class PowerProfilesSync:
             proc.wait(1)
         except Exception:
             pass
+        self._close_stdout(proc)
         if now - self._proc_started < MONITOR_QUICK_EXIT:
             self._quick_fails += 1
         else:

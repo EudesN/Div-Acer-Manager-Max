@@ -130,7 +130,8 @@ class GpuPowerInfo:
             return
         try:
             r = subprocess.run([smi, "-q", "-d", "POWER"], capture_output=True, text=True,
-                               timeout=NVIDIA_SMI_TIMEOUT, check=True)
+                               timeout=NVIDIA_SMI_TIMEOUT, check=True,
+                               env={**os.environ, "LC_ALL": "C"})
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
             log.debug(f"nvidia-smi -q -d POWER failed: {e}")
             return

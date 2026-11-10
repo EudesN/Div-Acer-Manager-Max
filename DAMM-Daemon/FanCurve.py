@@ -30,6 +30,7 @@ FAILSAFE_READS = 3        # consecutive failed temperature reads -> "0,0"
 NVIDIA_VENDOR = "0x10de"
 NVIDIA_SMI_ARGS = ["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"]
 NVIDIA_SMI_TIMEOUT = 2
+GPU_READ_DEADLINE = 3.0   # a GPU read taking longer is abandoned (GPU temperature unknown)
 GPU_READ_INTERVAL = 10.0  # query the dGPU at most this often so it can runtime-suspend
 ASLEEP_STATES = ("suspended", "suspending")
 
@@ -215,7 +216,8 @@ class TempSensors:
             return None, False
         try:
             result = subprocess.run([smi, *NVIDIA_SMI_ARGS], capture_output=True, text=True,
-                                    timeout=NVIDIA_SMI_TIMEOUT, check=True)
+                                    timeout=NVIDIA_SMI_TIMEOUT, check=True,
+                                    env={**os.environ, "LC_ALL": "C"})
             return float((result.stdout or "").strip().splitlines()[0]), False
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError,
                 ValueError, IndexError) as e:
@@ -252,6 +254,8 @@ class CurveEngine:
         self.last = self._empty_last()
         self.gpu_read_interval = GPU_READ_INTERVAL
         self._gpu_cache: Optional[Tuple[float, Optional[float], bool]] = None  # (time, temp, asleep)
+        self.gpu_read_deadline = GPU_READ_DEADLINE
+        self._gpu_reader: Optional[threading.Thread] = None
 
     @staticmethod
     def _empty_last() -> Dict:
@@ -308,6 +312,20 @@ class CurveEngine:
         return was_active
 
     def _run(self, stop_event: threading.Event):
+        clean = False
+        try:
+            self._loop(stop_event)
+            clean = stop_event.is_set()
+        finally:
+            if not clean:
+                # The thread is dying without a stop(): never leave fans at a fixed speed.
+                log.error("Fan curve engine thread exited unexpectedly; handing fans to firmware (0,0)")
+                try:
+                    self._write_fn(0, 0, threading.Event())
+                except Exception:
+                    log.exception("Could not write 0,0 after the fan curve engine died")
+
+    def _loop(self, stop_event: threading.Event):
         while not stop_event.is_set():
             self.step(stop_event=stop_event)
             if stop_event.wait(self.curve.get("interval", DEFAULT_INTERVAL)):
@@ -342,9 +360,36 @@ class CurveEngine:
         """GPU temperature, read at most every gpu_read_interval seconds (cached between)."""
         cache = self._gpu_cache
         if cache is None or now - cache[0] >= self.gpu_read_interval or now < cache[0]:
-            temp, asleep = self.sensors.gpu_temp()
+            temp, asleep = self._read_gpu_with_deadline()
             self._gpu_cache = cache = (now, temp, asleep)
         return cache[1], cache[2]
+
+    def _read_gpu_with_deadline(self) -> Tuple[Optional[float], bool]:
+        """Run the GPU read on a helper thread so a hung nvidia-smi (e.g. stuck in the
+        kernel, where subprocess's kill+wait would block) cannot freeze the engine."""
+        previous = self._gpu_reader
+        if previous is not None and previous.is_alive():
+            log.warning("Previous GPU temperature read is still running; GPU temperature unknown")
+            return None, False
+        box: Dict = {}
+
+        def work():
+            try:
+                box["result"] = self.sensors.gpu_temp()
+            except Exception as e:  # treated as "GPU temperature unknown"
+                box["error"] = e
+
+        reader = threading.Thread(target=work, name="DAMX-GpuRead", daemon=True)
+        self._gpu_reader = reader
+        reader.start()
+        reader.join(self.gpu_read_deadline)
+        if reader.is_alive():
+            log.warning(f"GPU temperature read exceeded {self.gpu_read_deadline:.0f} s; GPU temperature unknown")
+            return None, False
+        if "error" in box:
+            log.debug(f"GPU temperature read failed: {box['error']}")
+            return None, False
+        return box["result"]
 
     def _compute(self, now: float = 0.0) -> Optional[Tuple[int, int]]:
         curve = self.curve
@@ -361,10 +406,13 @@ class CurveEngine:
 
         gpu_temp, asleep = self._gpu_reading(now)
         cpu_pct = self._cpu.update(curve["cpu"], cpu_temp, curve["hysteresis"])
-        if gpu_temp is None:
-            # dGPU asleep (or no readable dGPU): follow the CPU curve, never wake it.
+        if gpu_temp is None and asleep:
+            # dGPU asleep: follow the CPU curve, never wake it.
             self._gpu.reset()
             gpu_pct = cpu_pct
+        elif gpu_temp is None:
+            # GPU awake (or absent) but unreadable: never drop below the last GPU target.
+            gpu_pct = max(cpu_pct, self._gpu.target or 0)
         else:
             gpu_pct = self._gpu.update(curve["gpu"], gpu_temp, curve["hysteresis"])
         self.last = {"cpu_temp": cpu_temp, "gpu_temp": gpu_temp, "cpu_percent": cpu_pct,

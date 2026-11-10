@@ -82,7 +82,7 @@ class FakeSystem:
         self.calls.append((list(cmd), kw))
         exe = os.path.basename(cmd[0])
         if exe == "busctl":
-            args = cmd[2:]
+            args = [a for a in cmd[1:] if not a.startswith("--")]
             if args[1] not in self.names:
                 return self._res(1, "", f"Call failed: The name {args[1]} was not provided by any .service files")
             if args[0] == "get-property":
@@ -253,7 +253,7 @@ def test_direction2_user_change_syncs_ppd(root, damx, sysfake):
     assert m.ppd_sync.drain()
     sets = sysfake.busctl("set-property")
     assert sets == [["/usr/bin/busctl" if sets and sets[0][0] == "/usr/bin/busctl" else sets[0][0],
-                     "--system", "set-property", NEW, "/org/freedesktop/UPower/PowerProfiles", NEW,
+                     "--system", "--auto-start=no", "set-property", NEW, "/org/freedesktop/UPower/PowerProfiles", NEW,
                      "ActiveProfile", "s", "power-saver"]]
     assert sysfake.active == "power-saver"
     # same ppd value -> no write

@@ -273,7 +273,14 @@ class DAMXManager:
         self.ppd_sync = PowerProfilesSync(self)
         self.gpu_power = GpuPowerInfo(self.state)
         self._startup_restore: Optional[Tuple[str, bool]] = None
-        self.fan_control_paused = False
+        # Whether the engine has been paused for the quiet profile (transition tracking;
+        # the paused state itself is derived from the real platform_profile).
+        self._pause_applied = False
+        self._fans_shutdown = False   # set by shutdown_fans(): nothing may drive the fans afterwards
+        self._fan_lost = False        # fan_speed disappeared after a driver reload
+        self._last_profile: Optional[str] = None
+        self._profile_watch_stop = threading.Event()
+        self._profile_watch_thread: Optional[threading.Thread] = None
         # Last fan mode requested (by the user or a restore): {"mode", "cpu", "gpu"}.
         self._fan_state: Optional[Dict] = None
 
@@ -502,9 +509,18 @@ class DAMXManager:
         ok = self._reload_module(tuple(module_args))
         if ok:
             self._wait_for_driver()
+        had_fan = self._fan_state is not None or self.curve_engine.active or self._fan_lost
         self._detect_hardware()
         log.info(f"Re-detected laptop type {self.laptop_type.name}; "
                  f"features: {', '.join(sorted(self.available_features))}")
+        if "fan_speed" not in self.available_features or not self.base_path:
+            if self.curve_engine.active:
+                log.error("fan_speed is gone after the driver reload; stopping the fan curve engine")
+            with self._fan_mode_lock:
+                self.curve_engine.stop()
+            self._fan_lost = had_fan or self._fan_lost
+        else:
+            self._fan_lost = False
         self._refresh_pause_state()
         if self.laptop_type != LaptopType.UNKNOWN:
             try:
@@ -847,9 +863,47 @@ class DAMXManager:
 
         with self.lock:
             ok = self._write_file(_platform_profile_path(), profile)
+            if ok:
+                self._last_profile = profile
         if ok:
             self._after_profile_change(profile)
         return ok
+
+    # ------------------------------------------------------------ external profile changes
+    def check_profile_change(self) -> bool:
+        """Detect platform_profile changes not made by the daemon (hotkey, other tools)
+        and run the same post-change logic.  Returns True if a change was handled."""
+        if "thermal_profile" not in self.available_features:
+            return False
+        with self.lock:
+            current = self.get_thermal_profile()
+            if not current or current == self._last_profile:
+                return False
+            previous, self._last_profile = self._last_profile, current
+        log.info(f"Thermal profile changed outside DAMX: {previous or '?'} -> {current}")
+        self._after_profile_change(current)
+        return True
+
+    def start_profile_watch(self, interval: float = 2.0):
+        if self._profile_watch_thread is not None and self._profile_watch_thread.is_alive():
+            return
+        self._profile_watch_stop.clear()
+
+        def loop():
+            while not self._profile_watch_stop.wait(interval):
+                try:
+                    self.check_profile_change()
+                except Exception:
+                    log.error(f"Profile watch failed:\n{traceback.format_exc()}")
+
+        self._profile_watch_thread = threading.Thread(target=loop, name="DAMX-ProfileWatch", daemon=True)
+        self._profile_watch_thread.start()
+
+    def stop_profile_watch(self, timeout: float = 3.0):
+        self._profile_watch_stop.set()
+        t = self._profile_watch_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
 
     def _after_profile_change(self, profile: str):
         """Every successful profile change (user, restore, battery logic, ppd) ends here."""
@@ -940,11 +994,18 @@ class DAMXManager:
             return ("", "")
         return self._read_fan_values() or ("0", "0")
 
+    @property
+    def fan_control_paused(self) -> bool:
+        """True while the REAL platform profile is quiet (fans under firmware control)."""
+        return ("fan_speed" in self.available_features
+                and self.get_thermal_profile() == QUIET_PROFILE)
+
     def get_fan_mode(self) -> str:
         """Current fan mode: curve (engine running), else from the driver: auto, max,
-        manual, unknown; '' when fan control is unavailable; auto while paused (quiet)."""
+        manual, unknown; '' when fan control is unavailable; auto while paused (quiet);
+        unknown when fan_speed disappeared after a driver reload."""
         if "fan_speed" not in self.available_features:
-            return ""
+            return "unknown" if self._fan_lost else ""
         if self.fan_control_paused:
             return "auto"
         if self.curve_engine.active:
@@ -967,9 +1028,14 @@ class DAMXManager:
             return self._write_file(os.path.join(self.base_path, "fan_speed"), f"{cpu},{gpu}")
 
     def _engine_write(self, cpu: int, gpu: int, stop_event: threading.Event) -> bool:
-        """Write used by the curve engine; refuses once the engine was stopped."""
+        """Write used by the curve engine; refuses once the engine was stopped, when
+        fan_speed is gone, or (except for the "0,0" hand-back) in the quiet profile."""
         with self.lock:
             if stop_event.is_set():
+                return False
+            if "fan_speed" not in self.available_features or not self.base_path:
+                return False
+            if (cpu, gpu) != (0, 0) and self.fan_control_paused:
                 return False
             return self._write_fan(cpu, gpu)
 
@@ -984,6 +1050,9 @@ class DAMXManager:
             return False
         if self.fan_control_paused:
             self._set_last_error(FAN_PAUSED_ERROR)
+            return False
+        if self._fans_shutdown:
+            self._set_last_error("the daemon is shutting down")
             return False
         with self._fan_mode_lock:
             self.curve_engine.stop()
@@ -1014,6 +1083,9 @@ class DAMXManager:
             return False
         if mode == "manual" and not (_is_int(cpu) and _is_int(gpu) and 0 <= cpu <= 100 and 0 <= gpu <= 100):
             self._set_last_error("manual fan speeds must be integers between 1 and 100")
+            return False
+        if self._fans_shutdown:
+            self._set_last_error("the daemon is shutting down")
             return False
         with self._fan_mode_lock:
             if self.fan_control_paused:
@@ -1048,27 +1120,27 @@ class DAMXManager:
 
     def _refresh_pause_state(self):
         """Pause fan control if the current profile is quiet (e.g. at start-up)."""
-        if "fan_speed" not in self.available_features:
-            self.fan_control_paused = False
-            return
-        if self.get_thermal_profile() == QUIET_PROFILE:
+        self._last_profile = self.get_thermal_profile() or None
+        if self.fan_control_paused:
             with self._fan_mode_lock:
-                self.fan_control_paused = True
+                self._pause_applied = True
                 self.curve_engine.stop()
+        else:
+            self._pause_applied = False
 
     def _fan_after_profile_change(self, profile: str):
         """quiet -> pause fan control (firmware auto); otherwise re-apply the fan mode,
         because the driver resets fan_speed to "0,0" on quiet/low-power."""
-        if "fan_speed" not in self.available_features:
+        if "fan_speed" not in self.available_features or self._fans_shutdown:
             return
         with self._fan_mode_lock:
             if profile == QUIET_PROFILE:
-                if not self.fan_control_paused:
+                if not self._pause_applied:
                     log.info("Quiet profile: fan control paused (fans under firmware control)")
-                self.fan_control_paused = True
+                self._pause_applied = True
                 self.curve_engine.stop()  # the driver already wrote "0,0"
                 return
-            was_paused, self.fan_control_paused = self.fan_control_paused, False
+            was_paused, self._pause_applied = self._pause_applied, False
             st = self._fan_state
             if st is None and self.state.restore_on_start:
                 entry = self.state.source(self.power_source())
@@ -1085,8 +1157,23 @@ class DAMXManager:
             else:
                 log.warning(f"Could not re-apply fan mode '{st['mode']}': {self.last_error}")
 
+    def ensure_unmanaged_fans_auto(self) -> bool:
+        """Start-up safety net: if no fan mode was restored and the driver reports a
+        non-auto fan_speed (e.g. left over from a crash), hand the fans to firmware."""
+        if "fan_speed" not in self.available_features or self._fan_state is not None:
+            return False
+        if self.curve_engine.active:
+            return False
+        values = self._read_fan_values()
+        if values is None or values == ("0", "0"):
+            return False
+        log.warning(f"fan_speed is {values[0]},{values[1]} but no fan mode is managed; writing 0,0")
+        return self._write_fan(0, 0)
+
     def shutdown_fans(self):
-        """On daemon shutdown: stop the engine and hand the fans back to firmware."""
+        """On daemon shutdown: stop the engine and hand the fans back to firmware.
+        Afterwards nothing (restore, profile changes) may drive the fans again."""
+        self._fans_shutdown = True
         with self._fan_mode_lock:
             self.curve_engine.stop(write_auto=True)
 
@@ -1098,8 +1185,15 @@ class DAMXManager:
             return "ac" if pm.current_source else "battery"
         return "battery" if read_external_power() is False else "ac"
 
+    def instant_power_source(self) -> str:
+        """Power source right now (not debounced); used to file user changes."""
+        online = read_external_power()
+        if online is None:
+            return self.power_source()
+        return "ac" if online else "battery"
+
     def persist_source(self, **fields):
-        self.state.update_source(self.power_source(), **fields)
+        self.state.update_source(self.instant_power_source(), **fields)
 
     def persist_fan_mode(self, mode: str, cpu: Optional[int] = None, gpu: Optional[int] = None):
         fields = {"fan_mode": mode}
@@ -1293,6 +1387,8 @@ class DAMXManager:
             cpu_fan, gpu_fan = self.get_fan_speed()
             settings["fan_speed"] = {"cpu": cpu_fan, "gpu": gpu_fan}
             settings["fan_mode"] = self.get_fan_mode()
+        elif self._fan_lost:
+            settings["fan_mode"] = "unknown"
 
         settings["fan_curve_active"] = self.curve_engine.active
         settings["fan_control_paused"] = self.fan_control_paused
@@ -1616,7 +1712,15 @@ class DaemonServer:
                 if not data:
                     break
                 buf += data
-                buf, keep_open = self._process_buffer(client_socket, buf, peer)
+                try:
+                    buf, keep_open = self._process_buffer(client_socket, buf, peer)
+                except OSError:
+                    raise
+                except Exception:
+                    # One bad request must never kill the connection handler.
+                    log.error(f"Unexpected error handling a request:\n{traceback.format_exc()}")
+                    self._send(client_socket, _err("Internal error while processing the request"))
+                    buf, keep_open = b"", True
                 if not keep_open:
                     break
         except OSError as e:
@@ -1667,12 +1771,16 @@ class DaemonServer:
                 obj, idx = decoder.raw_decode(text, idx)
             except json.JSONDecodeError:
                 return text[idx:].encode("utf-8")
+            except (RecursionError, ValueError):
+                log.error("Invalid JSON received")
+                self._send(client_socket, _err("Invalid JSON format"))
+                return b""
             self._handle_message(client_socket, obj, peer)
 
     def _handle_line(self, client_socket, line: bytes, peer: PeerInfo):
         try:
             obj = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, RecursionError):  # JSONDecodeError is a ValueError
             log.error("Invalid JSON received")
             self._send(client_socket, _err("Invalid JSON format"))
             return
@@ -2083,8 +2191,13 @@ class DAMXDaemon:
                 self.manager.restore_state("start")
             except Exception:
                 log.error(f"Restoring saved settings failed:\n{traceback.format_exc()}")
+            try:
+                self.manager.ensure_unmanaged_fans_auto()
+            except Exception:
+                log.error(f"Fan start-up check failed:\n{traceback.format_exc()}")
             if self.power_monitor:
                 self.power_monitor.start_monitoring()
+            self.manager.start_profile_watch()
             self.manager.ppd_sync.start()
             self.server.serve()
         except Exception as e:
@@ -2099,19 +2212,24 @@ class DAMXDaemon:
     def cleanup(self):
         """Clean up resources"""
         log.info("Cleaning up resources...")
+        if self.manager:
+            try:
+                self.manager.shutdown_fans()  # FIRST: engine active -> "0,0" (firmware auto)
+            except Exception:
+                log.error(f"Stopping the fan curve engine failed:\n{traceback.format_exc()}")
         if self.server:
             self.server.stop()
         if self.power_monitor:
             self.power_monitor.stop_monitoring()
         if self.manager:
             try:
+                self.manager.stop_profile_watch()
+            except Exception:
+                log.error(f"Stopping the profile watch failed:\n{traceback.format_exc()}")
+            try:
                 self.manager.ppd_sync.stop()  # terminates busctl monitor
             except Exception:
                 log.error(f"Stopping ppd sync failed:\n{traceback.format_exc()}")
-            try:
-                self.manager.shutdown_fans()  # engine active -> "0,0" (firmware auto)
-            except Exception:
-                log.error(f"Stopping the fan curve engine failed:\n{traceback.format_exc()}")
         if self._wrote_pid:
             try:
                 os.unlink(PID_FILE)
@@ -2140,12 +2258,45 @@ def parse_args():
     parser.add_argument('--version', action='version', version=f"DAMX-Daemon v{VERSION}")
     parser.add_argument('--debug', action='store_true', help="Enable debug mode")
     parser.add_argument('--config', type=str, help=f"Path to config file (default: {CONFIG_PATH})")
+    parser.add_argument('--reset-fans', action='store_true',
+                        help="Write 0,0 (firmware auto) to every linuwu_sense fan_speed attribute and exit "
+                             "(for ExecStopPost; does not touch the running daemon's socket or PID file)")
     return parser.parse_args()
+
+
+def reset_fans() -> int:
+    """Hand every known fan_speed attribute back to firmware ("0,0").
+
+    No socket, no threads, no state; always returns 0 (problems go to stderr).
+    """
+    found = 0
+    for group in ("nitro_sense", "predator_sense"):
+        path = _acer_wmi_path(group, "fan_speed")
+        if not os.path.exists(path):
+            continue
+        found += 1
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC)
+            try:
+                os.write(fd, b"0,0\n")
+            finally:
+                os.close(fd)
+            print(f"DAMX-Daemon --reset-fans: wrote 0,0 to {path}", file=sys.stderr)
+        except OSError as e:
+            print(f"DAMX-Daemon --reset-fans: cannot write {path}: {e}", file=sys.stderr)
+    if not found:
+        print("DAMX-Daemon --reset-fans: no fan_speed attribute found; nothing to do", file=sys.stderr)
+    return 0
 
 
 def main():
     """Main function"""
     args = parse_args()
+
+    # Handled before the root / socket / single-instance logic: ExecStopPost runs it
+    # while a (stopping) daemon may still own the socket and PID file.
+    if args.reset_fans:
+        sys.exit(reset_fans())
 
     if os.geteuid() != 0:
         print("This daemon must run as root. Please use sudo or run as root.", file=sys.stderr)

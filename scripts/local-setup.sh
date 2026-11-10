@@ -844,11 +844,17 @@ install_daemon() {
   if ! cat > "${SYSTEMD_DIR}/${DAEMON_SERVICE_NAME}" << EOL
 [Unit]
 Description=DAMX Daemon for Acer laptops
-After=systemd-modules-load.service
+# Started after (so stopped before) the driver's shutdown unload unit, so the
+# fan reset in ExecStopPost runs while linuwu_sense is still loaded.
+After=systemd-modules-load.service linuwu_sense.service
+Wants=linuwu_sense.service
 
 [Service]
 Type=simple
 ExecStart=${INSTALL_DIR}/daemon/DAMX-Daemon
+# Hand the fans back to firmware control (writes 0,0); safe if the daemon died.
+ExecStopPost=${INSTALL_DIR}/daemon/DAMX-Daemon --reset-fans
+TimeoutStopSec=15
 Restart=on-failure
 RestartSec=5
 User=root

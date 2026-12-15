@@ -11,7 +11,7 @@
         Title="DAMX // Acer Control"
         Icon="iconTransparent.png"
         WindowStartupLocation="CenterScreen"
-        SystemDecorations="Full"
+        WindowDecorations="Full"
         Background="{StaticResource BgBrush}"
 
         Width="1280" Height="720"
